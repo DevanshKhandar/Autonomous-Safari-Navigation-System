@@ -1,29 +1,91 @@
-# Autonomous Safari Navigation System
+# Autonomous Safari Navigation & Telemetry System (VorteX)
 
-An AI-powered, autonomous navigation and telemetry system designed for smart safari vehicles. This system integrates edge AI, wireless communication, and multiple sensors to ensure safe and efficient field navigation.
+A distributed **multi-ESP32 autonomous ground rover**, custom **KiCad PCB**, onboard **ESP32-CAM vision node**, and real-time **Node.js + Socket.io telemetry backend** built for autonomous track navigation, wildlife marker detection, and automated RFID checkpoint reporting.
 
-## 🚀 Overview
-The Autonomous Safari Navigation System is built around the ESP32 ecosystem. It leverages an ESP32-CAM for edge-based computer vision and an ESP32 for robust hardware control. The system automatically navigates predefined paths using IR sensors, stops for obstacles, and logs real-time telemetry (location and vehicle identity) using GPS and RFID modules.
+![Custom KiCad PCB Layout](PCB.jpeg)
 
-## ⚙️ Key Features
-- **Edge AI Vision:** Utilizes an ESP32-CAM to process visual data on the edge for intelligent routing and obstacle detection.
-- **Autonomous Navigation:** IR sensors provide continuous feedback for precise line-tracking and path-following capabilities.
-- **Real-Time Telemetry:** Integrates GPS for real-time location tracking and RFID for secure vehicle identification and logging.
-- **Wireless Command & Control:** Features a web-based dashboard hosted on the ESP32 to monitor telemetry, view camera feeds, and override autonomous controls if necessary.
-- **Closed-Loop System:** Combines onboard sensing, wireless telemetry, and automated reporting into a single, cohesive unit for field deployment.
+---
 
-## 🛠️ Hardware & Tech Stack
-- **Microcontrollers:** ESP32, ESP32-CAM
-- **Sensors:** IR Line Sensors, GPS Module (Neo-6M), MFRC522 RFID Reader
-- **Actuators:** DC Motors with L298N/L293D Motor Drivers
-- **Languages:** Embedded C / C++ (Arduino Framework)
+## System Architecture
 
-## 📡 System Architecture
-1. **Perception:** IR sensors read the path; the ESP32-CAM processes environmental visual cues.
-2. **Processing:** The main ESP32 aggregates sensor data, processes navigation algorithms, and handles RFID authentication.
-3. **Action:** Motor drivers execute precise movements based on the processing logic.
-4. **Telemetry:** Location and status data are transmitted over Wi-Fi to a monitoring station.
+Instead of overloading a single microcontroller with blocking camera inference, HTTP sockets, and high-rate motor control, **VorteX** splits real-time control, sensor telemetry, and edge vision across three dedicated ESP32 nodes communicating with a central Socket.io telemetry server:
 
-## 👨‍💻 Author
+```text
+┌─────────────────────────────────────┐
+│ ESP32 #1: Navigation (esp32_nav.ino)│
+│ • 5-ch weighted IR array [-2..+2]   │─── HTTP POST /api/telemetry (2 Hz) ──┐
+│ • Closed-loop PD/PID steering       │                                      │
+│ • TB6612FNG 5 kHz LEDC PWM drive    │                                      ▼
+└─────────────────────────────────────┘                           ┌─────────────────────┐
+                                                                  │   Backend Server    │
+┌─────────────────────────────────────┐                           │     (server.js)     │
+│ ESP32 #2: Telemetry Hub             │                           │ Express + Socket.io │
+│ (esp32_telemetry.ino)               │─── /api/telemetry (1 Hz) ─▶ • Live trajectory   │
+│ • Neo-6M GPS (TinyGPS++ UART2)      │─── /api/rfid (event) ────▶ • Detection log      │
+│ • MFRC522 SPI RFID checkpoint       │                           │ • Auto run report   │
+│ • Analog AQI sensor                 │                           └─────────────────────┘
+└─────────────────────────────────────┘                                      ▲
+                                                                             │
+┌─────────────────────────────────────┐                                      │
+│ ESP32-CAM: Vision (esp32_cam.ino)   │─── HTTP POST /api/detection ─────────┘
+│ • Onboard HSV wildlife detection    │    (label, confidence, 8s debounce)
+└─────────────────────────────────────┘
+```
+
+---
+
+## Key Engineering Features
+
+* **Closed-Loop PID Path Tracking (`esp32_nav.ino`):**
+  * Samples a 5-channel IR sensor array on ADC pins (`36, 39, 34, 35, 32`) using spatial weights `{-2.0, -1.0, 0.0, +1.0, +2.0}` to compute continuous cross-track error.
+  * Executes a tuned PD/PID steering loop (`Kp = 25.0, Kd = 18.0`) driving differential wheel speeds via a **TB6612FNG** dual H-bridge (`5 kHz`, 8-bit LEDC hardware PWM) while posting speed, track progress, and tracking error at `2 Hz`.
+* **Multi-Sensor Telemetry & Automated RFID Checkpoints (`esp32_telemetry.ino`):**
+  * Integrates **Neo-6M GPS** (`TinyGPS++` over `UART2` at 9600 baud), **MFRC522 RFID** over SPI (with 5-second cooldown debouncing), and analog air-quality (AQI) sensing.
+  * Scanning the finish/checkpoint RFID tag triggers `/api/rfid`, automatically closing the mission log and generating a timestamped run summary without human intervention.
+* **Onboard Edge Vision (`esp32_cam.ino`):**
+  * Runs real-time HSV color-space segmentation on an **AI-Thinker ESP32-CAM** every 2 seconds to classify target wildlife markers (`lion`, `elephant`, `giraffe`, `rhinoceros`) with an 8-second per-class suppression window to prevent duplicate event spam.
+* **Custom Hardware & Mechanical Design:**
+  * Custom **KiCad** schematics and PCB layouts (`VorteX.kicad_sch`, `VorteX.kicad_pcb`, `VorteX_LineFollower.kicad_pcb`) validated with Electrical & Design Rule Checks (`ERC.jpeg`, `DRC.jpeg`).
+  * Custom 3D-printed chassis assembly (`Assembly.stl`) and full Bill of Materials (`Bill of material vortex.pdf`).
+
+---
+
+## Repository Contents
+
+| File / Path | Description |
+| :--- | :--- |
+| `esp32_nav.ino` | ESP32 #1 firmware: 5-sensor weighted PID line follower + TB6612FNG PWM control + 2 Hz Wi-Fi telemetry |
+| `esp32_telemetry.ino` | ESP32 #2 firmware: TinyGPS++ UART2 GPS, MFRC522 SPI RFID checkpoint trigger, and AQI telemetry |
+| `esp32_cam.ino` | AI-Thinker ESP32-CAM firmware: onboard HSV detection with duplicate suppression + `/api/detection` client |
+| `standalone_auto_rover.ino` / `manual_rover.ino` | Standalone autonomous fallback and manual bring-up/testing sketches |
+| `line_test_esp1.ino` / `line_test_esp2.ino` | Sensor threshold calibration and bench-testing utilities |
+| `server.js` / `package.json` | Node.js + Express + Socket.io backend managing live telemetry streams, detections, and mission reports |
+| `VorteX.kicad_pro` / `.kicad_sch` / `.kicad_pcb` | Custom KiCad project, schematics, PCB layouts, and `DRC.jpeg` / `ERC.jpeg` verification reports |
+| `Assembly.stl` / `Bill of material vortex.pdf` | 3D CAD mechanical rover assembly and hardware BOM |
+| `submission video.mp4` | Hardware demonstration video of the rover in operation |
+
+---
+
+## Quick Start
+
+### 1. Start the Real-Time Telemetry Server
+```bash
+npm install
+node server.js
+# Server listens on http://0.0.0.0:3000
+```
+
+### 2. Flash the ESP32 Nodes
+1. Update `WIFI_SSID`, `WIFI_PASSWORD`, and `SERVER_IP` in `esp32_nav.ino`, `esp32_telemetry.ino`, and `esp32_cam.ino` to match your local network and host IP.
+2. Calibrate `IR_THRESHOLD` on the track surface using `line_test_esp1.ino`, then flash:
+   * `esp32_nav.ino` → Navigation ESP32 (`ESP32 Dev Module`)
+   * `esp32_telemetry.ino` → Telemetry ESP32 (`ESP32 Dev Module`, requires `MFRC522` & `TinyGPSPlus` libraries)
+   * `esp32_cam.ino` → AI-Thinker ESP32-CAM (`AI Thinker ESP32-CAM` board profile)
+
+---
+
+## Author
+
 **Devansh Khandar**  
-*Electronics & Telecommunication Engineer*
+B.Tech in Electronics & Telecommunication (Honors in AI/ML), DJ Sanghvi College of Engineering  
+[Portfolio](https://devanshkhandar-portfolio.vercel.app/) | [LinkedIn](https://www.linkedin.com/in/devansh-khandar-9573a521a/)
